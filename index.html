@@ -140,12 +140,57 @@ function dates(t){
  for(const m of t.matchAll(/\b(\d{1,2})\/(\d{1,2})\/(\d{4})\b/g))ds.push([iso(+m[3],+m[2],+m[1]),m[0],m.index]);
  for(const m of t.matchAll(/\b(\d{4})-(\d{2})-(\d{2})\b/g))ds.push([iso(+m[1],+m[2],+m[3]),m[0],m.index]);
  return ds}
+function completionEvidence(text){
+ const course=String.raw`(?:induction(?: of new employees)?|driver training|chemical retailer(?: course)?|training(?: module)?|course|module)`;
+ const action=String.raw`(?:completed|finished|passed)`;
+ const training=String.raw`(?:(?:their|the|this|his|her|a|our)\s+)?(?:AgLink Academy\s+)?`+course;
+ const activity=new RegExp(String.raw`\b`+action+String.raw`\s+`+training+String.raw`\b|\b`+course+String.raw`\s+(?:(?:has been|was|is)\s+)?`+action+String.raw`\b`,'i');
+ const status=/^(?:(?:training |course )?completion(?: date| status)?\s*:\s*|completed(?: on)?\s*:\s*)/i;
+ const uncertain=/\b(?:not|never|still|yet|no|unconfirmed|unverified|pending|incomplete|in progress|ongoing|overdue|outstanding|unable|await(?:s|ing)?|expects?|expected|due|scheduled|will|would|should|could|may|might|maybe|possibly|probably|if|whether|unclear|unsure|appears?|seems?|assum(?:e|ed|ing)|reportedly|claimed|believe[sd]?|thinks?|failed|wrong|incorrect|retracted|withdrawn)\b/i;
+ const unresolvedStatus=/^(?:(?:(?:training|course|completion)\s+)?status\s*:\s*)?(?:pending|incomplete|in progress|not started|not yet complete|unconfirmed|unknown|awaiting confirmation)$/i;
+ const completionTopic=new RegExp(String.raw`\b`+course+String.raw`\b|\b(?:complet\w*|finish(?:ed)?|pass(?:ed)?)\b`,'i');
+ const otherTopic=/\b(?:certificates?|receipts?|invoices?|claims?|payments?)\b/i;
+ const blockingStatus=/\b(?:in progress|incomplete|pending completion|awaiting completion|completion pending|not (?:yet )?(?:complete|completed|finished|passed|started)|failed)\b/i;
+ const clauses=text.replace(/[’‘]/g,"'").replace(/\b(\w+)n't\b/gi,'$1 not').split(/[\r\n;]+|[.!?](?:\s+|$)|,\s*(?=[a-z])|\s+\b(?:but|however|although|whereas|and)\b\s+/i);
+ let affirmative=false, blocked=false;
+ const foundDates=new Map();
+ for(const raw of clauses){
+   const clause=raw.trim().replace(/\b(?:training|induction|course|module|completion)\s+(?=certificates?\b)/gi,'');
+   const marker=status.exec(clause), statement=activity.exec(clause);
+   // Qualifiers in a separate certificate or payment clause do not describe the course.
+   const aboutCourse=completionTopic.test(clause) && (!otherTopic.test(clause) || Boolean(marker||statement) || /\b(?:training|induction|course|module)\b/i.test(clause));
+   if(unresolvedStatus.test(clause) || (aboutCourse && uncertain.test(clause)) || (blockingStatus.test(clause) && !otherTopic.test(clause))){
+     blocked=true;
+     continue;
+   }
+   const tail=marker ? clause.slice(marker[0].length).trim() : statement ? clause.slice(statement.index+statement[0].length).trim() : '';
+   if(!marker&&!statement)continue;
+   if(statement&&/\b(?:when|once|after|before|remind(?:er)?|ask|confirm whether|said|says|reported|check(?:ing)?|please check|unverified)\b/i.test(clause.slice(0,statement.index))){
+     blocked=true;
+     continue;
+   }
+   // Accept dates attached to the affirmative statement or supplied in a completion field.
+   const dated=tail.replace(/^on\s+/i,'');
+   const exact=dates(dated).find(([,label,offset])=>offset===0&&label.length===dated.length);
+   if(exact){
+     if(exact[0])foundDates.set(exact[0],exact[1]);
+     else blocked=true;
+   }else if(marker ? !/^(?:completed|complete|finished|passed|yes)$/i.test(tail) : tail!==''){
+     continue;
+   }
+   affirmative=true;
+ }
+ if(blocked||foundDates.size>1)return {state:'uncertain'};
+ if(!affirmative)return {state:'missing'};
+ const [date,label]=foundDates.entries().next().value||[];
+ return {state:'confirmed',date,label};
+}
 function read(t){
  const r={ev:[]},hit=(k,v,e)=>{r[k]=v;if(e)r.ev.push(e)};
  for(const k in COURSES){const m=t.match(COURSES[k].re);if(m){hit('c',k,m[0]);break}}
- const ds=dates(t);
- const good=ds.filter(d=>d[0]).sort((a,b)=>a[2]-b[2]),near=good.find(d=>/(complet|finish|pass)[^\n]*$/i.test(t.slice(0,d[2])))||good[0];
- if(near)hit('date',near[0],near[1]);
+ const completion=completionEvidence(t);
+ r.completion=completion.state;
+ if(completion.date)hit('date',completion.date,completion.label);
  const mem=S.members.find(m=>t.toLowerCase().includes(m.name.toLowerCase()));if(mem)hit('m',mem.id,t.substr(t.toLowerCase().indexOf(mem.name.toLowerCase()),mem.name.length));
  const lab=t.match(/(?:participant|employee|staff member|name)[ \t]*:[ \t]*([^\n]+)/i),known=S.people.find(p=>t.toLowerCase().includes(p.name.toLowerCase())),sen=t.match(/([A-Z][\w'’-]+ [A-Z][\w'’-]+)(?: from [^.\n]*?)? (?:has )?(?:completed|finished|passed)/);
  const nm=lab?lab[1].trim():known?known.name:sen?sen[1]:'';if(nm)hit('name',nm,nm);
@@ -158,8 +203,9 @@ function match(r){
  x=pool.filter(p=>{const b=low(p.name);return b.at(-1)===a.at(-1)&&(!r.m||p.m===r.m)&&(b[0].startsWith(a[0].slice(0,3))||a[0].startsWith(b[0].slice(0,3)))});
  return x.length===1?{kind:'near',p:x[0]}:{kind:'none'}}
 function check(e){
- const r=read(e.text),m=match(r),id=e.p??(m.p?.id||''),p=P(id),date=e.date??(r.date||''),is=[];
- let block=false;const add=(k,t,b)=>{is.push([k,t]);block=block||b};
+ const r=read(e.text),m=match(r),id=e.p??(m.p?.id||''),p=P(id),date=r.completion==='confirmed'?(e.date??(r.date||'')):'',is=[];
+ let block=false;const add=(k,t,b=false)=>{is.push([k,t]);block=block||b};
+ if(r.completion!=='confirmed')add('stop',r.completion==='uncertain'?'Completion is uncertain or conflicting. Check the source before recording.':'No affirmative training completion found. Check the source before recording.',true);
  if(!p)add('stop',r.name?`${r.name} is not on the enrolment list for this course.`:'No name found. Choose the enrolment yourself.',true);
  if(p&&r.c&&p.c!==r.c)add('stop',`The email is about ${COURSES[r.c].name}, but this enrolment is ${COURSES[p.c].name}.`,true);
  if(p&&r.m&&p.m!==r.m)add('stop',`The email names ${M(r.m).name}, but this person is enrolled under ${M(p.m).name}.`,true);
@@ -167,7 +213,7 @@ function check(e){
  if(p?.done)add('stop',`Already recorded as complete on ${fmt(p.done)}. This looks like a duplicate.`,true);
  const diff=p&&r.name&&r.name.toLowerCase()!==p.name.toLowerCase();
  if(diff){add('warn',`The email says ${r.name}. The list says ${p.name}.`);if(!e.same)block=true}
- if(!date)add('stop','No completion date found. Add it below.',true);else if(date>TODAY)add('stop','The completion date is in the future.',true);else if(p&&date<p.enrolled)add('stop',`The date is before enrolment on ${fmt(p.enrolled)}.`,true);
+ if(r.completion==='confirmed'&&!date)add('stop','No completion date found. Add it below.',true);else if(date>TODAY)add('stop','The completion date is in the future.',true);else if(p&&date&&date<p.enrolled)add('stop',`The date is before enrolment on ${fmt(p.enrolled)}.`,true);
  if(p&&!p.done){const w=waiting().filter(c=>c.m===p.m).reduce((a,c)=>a+c.amt,0),v=left(M(p.m))-w-COURSES[p.c].cost;if(v<0)add('warn',`${M(p.m).name} would be ${$$(-v)} over its allowance. The training can be recorded, but the claim will need a decision.`)}
  return{r,m,p,date,is,block,diff}}
 const draftFor=(p,date)=>{const m=M(p.m),c=COURSES[p.c],w=waiting().filter(x=>x.m===p.m&&x.p!==p.id).reduce((a,x)=>a+x.amt,0),v=left(m)-w-c.cost;
@@ -253,7 +299,7 @@ function pane(e){
  const k=check(e),mail=`<div><h3>${esc(e.subj)}</h3><div class="mail">${shine(e.text,k.r.ev)}</div></div>`;
  if(e.st!=='new'){const p=P(e.p);return`<div class="pane" id="pane"><div class="row between"><h2>${e.st==='done'?'Recorded':'Set aside'}</h2>${e.st==='aside'?'<button data-act="back">Move back</button>':''}</div>${e.st==='done'?`<p>${esc(p.name)} is complete, and a ${$$(COURSES[p.c].cost)} claim is waiting in Funds.</p><label>Message to ${esc(p.boss)}, ${esc(p.branch)}<textarea id="draft" rows="11">${esc(e.draft)}</textarea></label><div class="row"><button class="go" data-act="copydraft">Copy message</button><span class="sm dim">Nothing is sent from here.</span></div>`:''}${mail}</div>`}
  const unk=!k.p&&k.r.name&&k.r.c&&k.r.m;
- return`<div class="pane" id="pane"><div class="cols">${mail}<div><h3>Details to record</h3><div class="form"><label>Enrolment<select id="fp"><option value="">Choose a person</option>${S.people.map(p=>opt(p.id,`${p.name}, ${COURSES[p.c].name}`,k.p?.id)).join('')}</select></label>${k.p?`<p class="sm dim">${esc(M(k.p.m).name)}, ${esc(k.p.branch)}. Enrolled ${fmt(k.p.enrolled)}. Cost ${$$(COURSES[k.p.c].cost)}.</p>`:''}<label>Completed on<input type="date" id="fd" value="${k.date}"></label></div></div></div>
+ return`<div class="pane" id="pane"><div class="cols">${mail}<div><h3>Details to record</h3><div class="form"><label>Enrolment<select id="fp"><option value="">Choose a person</option>${S.people.map(p=>opt(p.id,`${p.name}, ${COURSES[p.c].name}`,k.p?.id)).join('')}</select></label>${k.p?`<p class="sm dim">${esc(M(k.p.m).name)}, ${esc(k.p.branch)}. Enrolled ${fmt(k.p.enrolled)}. Cost ${$$(COURSES[k.p.c].cost)}.</p>`:''}<label>Completed on<input type="date" id="fd" value="${k.date}"${k.r.completion==='confirmed'?'':' disabled'}></label></div></div></div>
  ${k.is.length?`<ul class="issues">${k.is.map(i=>`<li class="${i[0]}">${esc(i[1])}</li>`).join('')}</ul>`:'<p class="ok">Everything matches the enrolment list.</p>'}
  ${k.diff&&!k.p.done?`<label class="tick"><input type="checkbox" id="fs"${e.same?' checked':''}>I have checked this is the same person</label>`:''}
  <div class="row"><button class="go" data-act="approve"${k.block?' disabled':''}>Approve and record</button>${unk?'<button data-act="addfrom">Add to the list</button>':''}<button data-act="aside">Set aside</button></div></div>`}
